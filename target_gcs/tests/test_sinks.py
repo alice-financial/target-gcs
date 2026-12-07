@@ -5,12 +5,10 @@ from target_gcs.sinks import GCSSink
 from target_gcs.target import TargetGCS
 
 
-def build_sink(config={}):
-    default_config = {"bucket_name": "test-bucket", "credentials_file": "./creds.json"}
-    config.update(default_config)
-    print(232222, config)
+def build_sink(config=None):
+    config = {"bucket_name": "test-bucket", "credentials_file": "./creds.json", **(config or {})}
     return GCSSink(
-        TargetGCS(config=config), "my_stream", {"properties": {}}, key_properties=config
+        TargetGCS(config=config), "my_stream", {"properties": {}}, key_properties=[]
     )
 
 

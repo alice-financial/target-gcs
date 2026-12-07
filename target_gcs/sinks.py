@@ -1,7 +1,11 @@
-"""GCS target sink class, which handles writing streams.
-Opens an I/O stream pointed to a blob in the GCS bucket
-As messages are received from the source, they are streamed to the bucket. As the max batch size is reached, the queue is emptied and written to the I/O streams
+"""GCS target sink classes, which handle writing streams.
 
+GCSBatchSink (the default) writes each batch of records to its own GCS object
+and closes it before the batch counts as done, so the target never emits
+state for records that are not yet stored in GCS.
+
+GCSSink is upstream's sink: it streams every record of a stream into one GCS
+object, which only becomes visible when the stream ends.
 """
 import time
 from collections import defaultdict
@@ -12,8 +16,40 @@ from typing import Optional
 import orjson
 import smart_open
 from google.cloud.storage import Client
-from singer_sdk.sinks import RecordSink
-from singer_sdk.sinks import BatchSink
+from singer_sdk.sinks import BatchSink, RecordSink
+
+OUTPUT_FORMAT = "jsonl"
+
+
+def build_client(config: dict) -> Client:
+    """Return a GCS client from credentials_json, credentials_file or the environment."""
+    credentials_json = config.get("credentials_json")
+    credentials_path = config.get("credentials_file")
+    if credentials_json:
+        return Client.from_service_account_info(orjson.loads(credentials_json))
+    if credentials_path:
+        return Client.from_service_account_json(credentials_path)
+    return Client()
+
+
+def render_key_name(config: dict, stream_name: str, timestamp: int) -> str:
+    """Return the object key for a stream, filling in the naming convention's tokens."""
+    base_key_name = config.get(
+        "key_naming_convention",
+        f"{stream_name}_{timestamp}.{OUTPUT_FORMAT}",
+    )
+    prefixed_key_name = (
+        f'{config.get("key_prefix", "")}/{base_key_name}'.replace("//", "/")
+    ).lstrip("/")
+    date = datetime.today().strftime(config.get("date_format", "%Y-%m-%d"))
+    return prefixed_key_name.format_map(
+        defaultdict(
+            str,
+            stream=stream_name,
+            date=date,
+            timestamp=timestamp,
+        )
+    )
 
 
 class GCSSink(RecordSink):
@@ -35,24 +71,8 @@ class GCSSink(RecordSink):
     def key_name(self) -> str:
         """Return the key name."""
         if not self._key_name:
-            extraction_timestamp = round(time.time())
-            base_key_name = self.config.get(
-                "key_naming_convention",
-                f"{self.stream_name}_{extraction_timestamp}.{self.output_format}",
-            )
-            prefixed_key_name = (
-                f'{self.config.get("key_prefix", "")}/{base_key_name}'.replace(
-                    "//", "/"
-                )
-            ).lstrip("/")
-            date = datetime.today().strftime(self.config.get("date_format", "%Y-%m-%d"))
-            self._key_name = prefixed_key_name.format_map(
-                defaultdict(
-                    str,
-                    stream=self.stream_name,
-                    date=date,
-                    timestamp=extraction_timestamp,
-                )
+            self._key_name = render_key_name(
+                self.config, self.stream_name, round(time.time())
             )
         return self._key_name
 
@@ -60,27 +80,17 @@ class GCSSink(RecordSink):
     def gcs_write_handle(self) -> FileIO:
         """Opens a stream for writing to the target cloud object"""
         if not self._gcs_write_handle:
-            credentials_path = self.config.get("credentials_file")
-            credentials_json = self.config.get("credentials_json")
-            if credentials_json:
-                client = Client.from_service_account_info(orjson.loads(credentials_json))
-            elif credentials_path:
-                Client.from_service_account_json(credentials_path)
-            else:
-                Client()
             self._gcs_write_handle = smart_open.open(
                 f'gs://{self.config.get("bucket_name")}/{self.key_name}',
                 "wb",
-                transport_params=dict(
-                    client=client
-                ),
+                transport_params=dict(client=build_client(self.config)),
             )
         return self._gcs_write_handle
 
     @property
     def output_format(self) -> str:
         """In the future maybe we will support more formats"""
-        return "jsonl"
+        return OUTPUT_FORMAT
 
     def process_record(self, record: dict, context: dict) -> None:
         """Process the record.
@@ -92,7 +102,10 @@ class GCSSink(RecordSink):
             orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE)
         )
 
+
 class GCSBatchSink(BatchSink):
+    """Writes each batch of records to its own GCS object."""
+
     def __init__(self, target, stream_name, schema, key_properties):
         super().__init__(
             target=target,
@@ -100,53 +113,49 @@ class GCSBatchSink(BatchSink):
             schema=schema,
             key_properties=key_properties,
         )
+        self._client: Optional[Client] = None
+        self._last_timestamp = 0
+        if "{timestamp}" not in self.config.get("key_naming_convention", "{timestamp}"):
+            self.logger.warning(
+                "key_naming_convention has no {timestamp} token, so every batch of "
+                "stream '%s' will be written to the same object and overwrite the "
+                "previous one.",
+                self.stream_name,
+            )
 
     @property
     def output_format(self) -> str:
         """In the future maybe we will support more formats"""
-        return "jsonl"
+        return OUTPUT_FORMAT
+
+    @property
+    def client(self) -> Client:
+        if self._client is None:
+            self._client = build_client(self.config)
+        return self._client
+
+    def next_timestamp(self) -> int:
+        """Return a Unix timestamp in seconds, larger than any this sink returned before.
+
+        Batches can finish within the same second. Taking the wall clock as-is
+        would give them the same key, and each would overwrite the last. Bumping
+        by one second keeps keys unique and in write order, which is the order
+        readers of the bucket (e.g. charon) rely on.
+        """
+        self._last_timestamp = max(round(time.time()), self._last_timestamp + 1)
+        return self._last_timestamp
 
     def key_name(self) -> str:
-        """Return the key name."""
-        extraction_timestamp = round(time.time())
-        base_key_name = self.config.get(
-            "key_naming_convention",
-            f"{self.stream_name}_{extraction_timestamp}.{self.output_format}",
-        )
-        prefixed_key_name = (
-            f'{self.config.get("key_prefix", "")}/{base_key_name}'.replace(
-                "//", "/"
-            )
-        ).lstrip("/")
-        date = datetime.today().strftime(self.config.get("date_format", "%Y-%m-%d"))
-        return prefixed_key_name.format_map(
-            defaultdict(
-                str,
-                stream=self.stream_name,
-                date=date,
-                timestamp=extraction_timestamp,
-            )
-        )
+        """Return the key name for a new batch."""
+        return render_key_name(self.config, self.stream_name, self.next_timestamp())
 
     def gcs_write_handle(self) -> FileIO:
-        """Opens a stream for writing to the target cloud object"""
-        credentials_path = self.config.get("credentials_file")
-        credentials_json = self.config.get("credentials_json")
-        if credentials_json:
-            client = Client.from_service_account_info(orjson.loads(credentials_json))
-        elif credentials_path:
-            Client.from_service_account_json(credentials_path)
-        else:
-            Client()
-        handle = smart_open.open(
+        """Opens a stream for writing to a new cloud object"""
+        return smart_open.open(
             f'gs://{self.config.get("bucket_name")}/{self.key_name()}',
             "wb",
-            transport_params=dict(
-                client=client
-            ),
+            transport_params=dict(client=self.client),
         )
-
-        return handle
 
     def process_batch(self, context: dict) -> None:
         """Write out any prepped records and return once fully written."""
