@@ -1,11 +1,12 @@
 import io
 import logging
+from decimal import Decimal
 
 import orjson
 import pytest
 
 import target_gcs.sinks as sinks
-from target_gcs.sinks import GCSBatchSink, build_client
+from target_gcs.sinks import GCSBatchSink, GCSSink, build_client
 from target_gcs.target import TargetGCS
 
 KEY_NAMING_CONVENTION = "{stream}/export_date={date}/{timestamp}.jsonl"
@@ -89,6 +90,70 @@ def test_batch_is_written_as_jsonl(written, frozen_time):
 
     _, body = written[0]
     assert [orjson.loads(line) for line in body.splitlines()] == [{"id": 1}, {"id": 2}]
+
+
+def test_batch_writes_decimals_as_floats(written, frozen_time):
+    subject = build_batch_sink()
+    subject.process_batch(
+        {
+            "records": [
+                {
+                    "id": 1,
+                    "confidence": Decimal("0.95"),
+                    "object": {"latitude": Decimal("40.7128"), "rates": [Decimal("1.5")]},
+                    "bad": Decimal("NaN"),
+                }
+            ]
+        }
+    )
+
+    _, body = written[0]
+    assert orjson.loads(body) == {
+        "id": 1,
+        "confidence": 0.95,
+        "object": {"latitude": 40.7128, "rates": [1.5]},
+        "bad": None,
+    }
+
+
+def test_floats_in_singer_messages_are_written_unchanged(written, frozen_time):
+    """singer-sdk turns floats in incoming messages into Decimals; they must still write."""
+    record = {"id": 1, "confidence": 0.95, "object": {"latitude": 40.7128, "whole": 2.0}}
+    messages = [
+        {
+            "type": "SCHEMA",
+            "stream": "public-versions",
+            "schema": {"properties": {"id": {"type": "integer"}}},
+            "key_properties": ["id"],
+        },
+        {"type": "RECORD", "stream": "public-versions", "record": record},
+    ]
+    target = TargetGCS(
+        config={
+            "bucket_name": "test-bucket",
+            "key_naming_convention": KEY_NAMING_CONVENTION,
+            "add_record_metadata": False,
+        }
+    )
+
+    target.listen(io.StringIO("".join(orjson.dumps(m).decode() + "\n" for m in messages)))
+
+    _, body = written[0]
+    assert body == orjson.dumps(record) + b"\n"
+
+
+def test_record_sink_writes_decimals_as_floats(written):
+    sink = GCSSink(
+        TargetGCS(config={"bucket_name": "test-bucket"}),
+        "my_stream",
+        {"properties": {}},
+        key_properties=[],
+    )
+    sink.process_record({"id": 1, "confidence": Decimal("0.95")}, {})
+    sink.gcs_write_handle.close()
+
+    _, body = written[0]
+    assert orjson.loads(body) == {"id": 1, "confidence": 0.95}
 
 
 def test_warns_when_naming_convention_has_no_timestamp(caplog):
