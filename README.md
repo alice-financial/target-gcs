@@ -4,6 +4,17 @@
 
 Build with the [Meltano Target SDK](https://sdk.meltano.com).
 
+## About this fork (`alice` branch)
+
+This branch is Alice's fork of [Datateer/target-gcs](https://github.com/Datateer/target-gcs). Releases are tags named `alice-<version>`, and meltano-elt installs one of them. It differs from upstream in these ways:
+
+- **`credentials_json` setting.** The service account key can be passed as a JSON string, for example from an environment variable, not just as a file path. If both are set, `credentials_json` wins. With neither, the client uses the environment's default credentials.
+- **One GCS object per batch (`GCSBatchSink`, the default sink).** Upstream's `GCSSink` streams every record of a stream into one object, which only becomes visible when the stream ends. Meanwhile the SDK emits state after each batch, so a crash mid-run can leave state pointing past records that never reached GCS. `GCSBatchSink` writes and closes one object per batch (10,000 records by default) before that batch's state is emitted.
+- **Unique, ordered key names per batch.** Each batch gets its own `{timestamp}` (Unix seconds). If two batches finish in the same second, the later one gets the next second, so no batch overwrites another and names within a folder sort in write order. charon relies on that order. Before `alice-1.1.0`, same-second batches overwrote each other; with object versioning on, the overwritten data survives as older versions of the object. Keep `{timestamp}` in `key_naming_convention`: without it every batch writes to the same object, and the target logs a warning.
+- **Python 3.10 and newer** (tested on 3.11 and 3.13), on a current singer-sdk.
+
+Files written by the first version of the batch sink (before PR #2, September 2023) hold one JSON array per file, not JSONL.
+
 ## Installation
 
 - [ ] `Developer TODO:` Update the below as needed to correctly describe the install procedure. For instance, if you do not have a PyPi repo, or if you want users to directly install from your git repo, you can modify this step as appropriate.
