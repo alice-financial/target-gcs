@@ -78,9 +78,10 @@ tap-carbon-intensity | target-gcs --config /path/to/target-gcs-config.json
 
 ### Initialize your Development Environment
 
+Install [uv](https://docs.astral.sh/uv/), then:
+
 ```bash
-pipx install poetry
-poetry install
+uv sync
 ```
 
 ### Create and Run Tests
@@ -89,13 +90,13 @@ Create tests within the `target_gcs/tests` subfolder and
 then run:
 
 ```bash
-poetry run pytest
+uv run pytest
 ```
 
-You can also test the `target-gcs` CLI interface directly using `poetry run`:
+You can also test the `target-gcs` CLI interface directly using `uv run`:
 
 ```bash
-poetry run target-gcs --help
+uv run target-gcs --help
 ```
 
 ### Testing with [Meltano](https://meltano.com/)
