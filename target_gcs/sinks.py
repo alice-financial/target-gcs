@@ -10,6 +10,7 @@ object, which only becomes visible when the stream ends.
 import time
 from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
 from io import FileIO
 from typing import Optional
 
@@ -19,6 +20,24 @@ from google.cloud.storage import Client
 from singer_sdk.sinks import BatchSink, RecordSink
 
 OUTPUT_FORMAT = "jsonl"
+
+
+def _json_default(obj):
+    """Serialize what orjson can't natively: singer-sdk's Decimals.
+
+    singer-sdk parses every float in an incoming record as a Decimal, and
+    orjson refuses Decimals. Writing them back as floats gives the same JSON
+    the tap sent (only floats become Decimals; integers stay ints). NaN and
+    Infinity are written as null, as orjson does for float NaN and Infinity.
+    """
+    if isinstance(obj, Decimal):
+        return float(obj)
+    raise TypeError
+
+
+def serialize_record(record: dict) -> bytes:
+    """Return a record as one line of JSON."""
+    return orjson.dumps(record, default=_json_default, option=orjson.OPT_APPEND_NEWLINE)
 
 
 def build_client(config: dict) -> Client:
@@ -98,9 +117,7 @@ class GCSSink(RecordSink):
         Developers may optionally read or write additional markers within the
         passed `context` dict from the current batch.
         """
-        self.gcs_write_handle.write(
-            orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE)
-        )
+        self.gcs_write_handle.write(serialize_record(record))
 
 
 class GCSBatchSink(BatchSink):
@@ -161,5 +178,5 @@ class GCSBatchSink(BatchSink):
         """Write out any prepped records and return once fully written."""
         handle = self.gcs_write_handle()
         for record in context["records"]:
-            handle.write(orjson.dumps(record, option=orjson.OPT_APPEND_NEWLINE))
+            handle.write(serialize_record(record))
         handle.close()
