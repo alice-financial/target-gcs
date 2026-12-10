@@ -2,7 +2,7 @@ import io
 import logging
 from decimal import Decimal
 
-import orjson
+import meteorjson as orjson
 import pytest
 
 import target_gcs.sinks as sinks
