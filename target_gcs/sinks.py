@@ -14,7 +14,7 @@ from decimal import Decimal
 from io import FileIO
 from typing import Optional
 
-import orjson
+import meteorjson as orjson
 import smart_open
 from google.cloud.storage import Client
 from singer_sdk.sinks import BatchSink, RecordSink
